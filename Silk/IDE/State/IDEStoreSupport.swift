@@ -114,3 +114,229 @@ nonisolated enum TracebackParser {
         return hasher.finalize()
     }
 }
+
+// MARK: - Attached document bookmark & in-place saving
+
+/// Persists a security-scoped bookmark for the active `.py` document and
+/// handles coordinated in-place UTF-8 saves without reopening a save dialog.
+nonisolated struct DocumentBookmarkStore: Sendable {
+    private let suiteName: String?
+    private let key: String
+
+    init(suiteName: String? = nil, key: String = IDEPreferences.documentBookmark) {
+        self.suiteName = suiteName
+        self.key = key
+    }
+
+    private var defaults: UserDefaults {
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            return suite
+        }
+        return .standard
+    }
+
+    /// Saves a security-scoped bookmark for `url`. Call while security-scoped
+    /// access to `url` is active (e.g. inside `fileImporter`/`fileExporter`
+    /// completion or an active save).
+    func saveBookmark(for url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        #if os(macOS)
+        let options: URL.BookmarkCreationOptions = [.withSecurityScope]
+        #else
+        let options: URL.BookmarkCreationOptions = []
+        #endif
+
+        if let data = try? url.bookmarkData(
+            options: options,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            defaults.set(data, forKey: key)
+        } else if let fallback = try? url.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            defaults.set(fallback, forKey: key)
+        }
+    }
+
+    func clearBookmark() {
+        defaults.removeObject(forKey: key)
+    }
+
+    /// Resolves the persisted bookmark and reads the file's UTF-8 contents.
+    func restoreDocument() -> (url: URL, text: String)? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+
+        var isStale = false
+        #if os(macOS)
+        let resolved: URL? = (try? URL(
+            resolvingBookmarkData: data,
+            options: .withSecurityScope,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )) ?? (try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ))
+        #else
+        let resolved = try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        #endif
+
+        guard let url = resolved else {
+            clearBookmark()
+            return nil
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        guard let text = try? Self.readUTF8(from: url) else {
+            clearBookmark()
+            return nil
+        }
+
+        if isStale {
+            saveBookmark(for: url)
+        }
+        return (url, text)
+    }
+
+    static func readUTF8(from url: URL) throws -> String {
+        var coordinatorError: NSError?
+        var readResult: Result<String, Error>?
+
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            readResult = Result {
+                try String(contentsOf: coordinatedURL, encoding: .utf8)
+            }
+        }
+
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        return try readResult?.get() ?? String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// Writes `text` directly back to `url` in place using `NSFileCoordinator`.
+    static func writeUTF8(_ text: String, to url: URL) throws {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let payload = Data(text.utf8)
+        var coordinatorError: NSError?
+        var writeResult: Result<Void, Error>?
+
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+            writeResult = Result {
+                try payload.write(to: coordinatedURL, options: .atomic)
+            }
+        }
+
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        if let writeResult {
+            try writeResult.get()
+        } else {
+            try payload.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Returns `true` when a write failure means the attached URL is missing or
+    /// no longer writable, so the app should fall back to presenting Save As.
+    static func shouldFallbackToSaveDialog(for error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSCocoaErrorDomain else { return false }
+        let fallbackCodes: Set<Int> = [
+            NSFileNoSuchFileError,
+            NSFileReadNoSuchFileError,
+            NSFileWriteNoPermissionError,
+            NSFileReadNoPermissionError,
+            NSFileWriteVolumeReadOnlyError,
+        ]
+        return fallbackCodes.contains(nsError.code)
+    }
+}
+
+// MARK: - Persisted workspace data files
+
+/// Mirrors imported Workspace Files inside Application Support so files attached
+/// to `/home/pyodide` survive Python restarts and app relaunches.
+nonisolated struct WorkspaceFileStorage: Sendable {
+    let directoryURL: URL
+
+    init(directoryURL: URL) {
+        self.directoryURL = directoryURL
+    }
+
+    static var live: WorkspaceFileStorage? {
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            return nil
+        }
+        return WorkspaceFileStorage(
+            directoryURL: appSupport
+                .appendingPathComponent("Silk", isDirectory: true)
+                .appendingPathComponent("WorkspaceFiles", isDirectory: true)
+        )
+    }
+
+    func save(named name: String, data: Data) {
+        guard let target = safeFileURL(for: name) else { return }
+        do {
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try data.write(to: target, options: .atomic)
+        } catch {
+            // Non-fatal: file still lives in the active Pyodide session.
+        }
+    }
+
+    func delete(named name: String) {
+        guard let target = safeFileURL(for: name) else { return }
+        try? FileManager.default.removeItem(at: target)
+    }
+
+    func loadAll() -> [(name: String, data: Data)] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return urls
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            .compactMap { url in
+                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      let data = try? Data(contentsOf: url)
+                else { return nil }
+                return (url.lastPathComponent, data)
+            }
+    }
+
+    private func safeFileURL(for name: String) -> URL? {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\")
+        else { return nil }
+        return directoryURL.appendingPathComponent(name, isDirectory: false)
+    }
+}

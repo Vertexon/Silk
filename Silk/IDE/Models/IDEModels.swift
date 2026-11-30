@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Preferences
 
-enum IDEPreferences {
+nonisolated enum IDEPreferences {
     static let paneAxis = "Silk.paneAxis"
     static let legacyPaneAxis = "Spyder.paneAxis"
     static let autoCloseBrackets = "Silk.autoCloseBrackets"
@@ -11,6 +11,7 @@ enum IDEPreferences {
     static let autoComplete = "Silk.autoComplete"
     static let autoInsertColons = "Silk.autoInsertColons"
     static let autoIndent = "Silk.autoIndent"
+    static let documentBookmark = "Silk.documentBookmark"
 
     static func migrateIfNeeded(defaults: UserDefaults = .standard) {
         if defaults.object(forKey: paneAxis) == nil,

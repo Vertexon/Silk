@@ -49,7 +49,7 @@ enum PrivacyPolicyContent {
         ),
         PrivacyPolicySection(
             heading: "Contact",
-            body: "If you have any questions or enquiries regarding this privacy policy, please contact the developer, Isaac Heung, via the App Store support page for Silk."
+            body: "If you have any questions or enquiries regarding this privacy policy, please contact the developer, Isaac Heung, at isaacheungdev@gmail.com."
         ),
     ]
 }

@@ -17,10 +17,15 @@ struct MyApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
-                Button("Save Python File…") {
-                    store.isPresentingSaveDocument = true
+                Button("Save") {
+                    store.saveDocument()
                 }
                 .keyboardShortcut("s", modifiers: .command)
+
+                Button("Save As…") {
+                    store.isPresentingSaveDocument = true
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
 
                 Button("Workspace Files…") {
                     store.isPresentingWorkspaceFiles = true

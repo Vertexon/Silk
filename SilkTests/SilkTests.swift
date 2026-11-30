@@ -307,6 +307,91 @@ struct EditorTextHelpersTests {
             ) == nil
         )
     }
+
+    @Test func autoCloseSkipsWhenCaretNextToContent() {
+        // Brackets and quotes must NOT auto-close directly before content (identifiers,
+        // numbers, operators, openers, or emoji).
+        let blockingNext: [NSString] = ["foo", "123", "(x)", "-x", "😀"]
+        for existing in blockingNext {
+            for opener in ["(", "[", "{", "\"", "'"] {
+                #expect(
+                    EditorTextHelpers.autoCloseEdit(
+                        forReplacement: opener,
+                        at: NSRange(location: 0, length: 0),
+                        in: existing,
+                        autoClosesBrackets: true,
+                        autoClosesQuotes: true
+                    ) == nil
+                )
+            }
+        }
+
+        // Before an existing quoted string, mismatched openers/quotes don't auto-close
+        // and the matching quote steps over rather than inserting a duplicate pair.
+        for opener in ["(", "[", "{", "'"] {
+            #expect(
+                EditorTextHelpers.autoCloseEdit(
+                    forReplacement: opener,
+                    at: NSRange(location: 0, length: 0),
+                    in: "\"hi\"" as NSString,
+                    autoClosesBrackets: true,
+                    autoClosesQuotes: true
+                ) == nil
+            )
+        }
+        #expect(
+            EditorTextHelpers.autoCloseEdit(
+                forReplacement: "\"",
+                at: NSRange(location: 0, length: 0),
+                in: "'hi'" as NSString,
+                autoClosesBrackets: true,
+                autoClosesQuotes: true
+            ) == nil
+        )
+
+        // Auto-closing MUST still work before end-of-line, whitespace, and closing/separating delimiters.
+        let allowedNext: [NSString] = ["", " x", "\tx", "\nx", ")", "]", "}", ",", ":", ";"]
+        for existing in allowedNext {
+            #expect(
+                EditorTextHelpers.autoCloseEdit(
+                    forReplacement: "(",
+                    at: NSRange(location: 0, length: 0),
+                    in: existing,
+                    autoClosesBrackets: true,
+                    autoClosesQuotes: true
+                ) == .insert("()", caretOffset: 1)
+            )
+            #expect(
+                EditorTextHelpers.autoCloseEdit(
+                    forReplacement: "\"",
+                    at: NSRange(location: 0, length: 0),
+                    in: existing,
+                    autoClosesBrackets: true,
+                    autoClosesQuotes: true
+                ) == .insert("\"\"", caretOffset: 1)
+            )
+        }
+
+        // Stepping over an existing matching quote or closing bracket still works.
+        #expect(
+            EditorTextHelpers.autoCloseEdit(
+                forReplacement: "\"",
+                at: NSRange(location: 1, length: 0),
+                in: "\"\"x" as NSString,
+                autoClosesBrackets: true,
+                autoClosesQuotes: true
+            ) == .moveCaret(2)
+        )
+        #expect(
+            EditorTextHelpers.autoCloseEdit(
+                forReplacement: ")",
+                at: NSRange(location: 1, length: 0),
+                in: "()x" as NSString,
+                autoClosesBrackets: true,
+                autoClosesQuotes: true
+            ) == .moveCaret(2)
+        )
+    }
 }
 
 // MARK: - BridgePayloads
@@ -585,6 +670,23 @@ struct IDEStoreTests {
 
         #expect(store.plots.count == 1)
         #expect(store.plots.first?.pixelWidth == 1)
+        // Rerunning stays on Console instead of forcing a switch to Plots.
+        #expect(store.selectedTab == .console)
+
+        // When already viewing Plots, rerunning stays on Plots as new figures arrive.
+        store.selectedTab = .plots
+        store.handle(.result(RunOutcome(
+            requestId: "run-1b",
+            succeeded: true,
+            durationMs: 8,
+            errorText: nil,
+            variables: [],
+            plots: [payload]
+        )))
+        for _ in 0..<50 where store.plots.count < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.plots.count == 2)
         #expect(store.selectedTab == .plots)
 
         // Trigger a decode and immediately clear plots -> stale decode must be discarded.
@@ -650,6 +752,94 @@ struct IDEStoreTests {
         defaults.set(SplitAxisPreference.stacked.rawValue, forKey: IDEPreferences.legacyPaneAxis)
         IDEPreferences.migrateIfNeeded(defaults: defaults)
         #expect(defaults.string(forKey: IDEPreferences.paneAxis) == SplitAxisPreference.sideBySide.rawValue)
+    }
+
+    @Test func saveDocumentWritesInPlaceWithoutOpeningDialog() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SilkSaveTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("analysis.py")
+        try "x = 1\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = IDEStore(bootsAutomatically: false)
+
+        // Saving before any file is attached opens the Save dialog.
+        store.saveDocument()
+        #expect(store.isPresentingSaveDocument)
+        store.isPresentingSaveDocument = false
+
+        // Attaching a file and editing allows silent in-place save without reopening the dialog.
+        store.loadDocument(text: "x = 1\n", name: fileURL.lastPathComponent, url: fileURL)
+        store.source = "x = 42\nprint(x)\n"
+        #expect(store.hasUnsavedChanges)
+
+        store.saveDocument()
+        #expect(!store.isPresentingSaveDocument)
+        #expect(!store.hasUnsavedChanges)
+        #expect(store.documentError == nil)
+        #expect(try String(contentsOf: fileURL, encoding: .utf8) == "x = 42\nprint(x)\n")
+
+        // If the attached parent directory disappears, saving falls back to the Save dialog.
+        let missingURL = tempDir
+            .appendingPathComponent("removed-folder", isDirectory: true)
+            .appendingPathComponent("gone.py")
+        store.documentURL = missingURL
+        store.source = "x = 99\n"
+        store.saveDocument()
+        #expect(store.isPresentingSaveDocument)
+        #expect(store.documentURL == nil)
+    }
+
+    @Test func attachedDocumentBookmarkRestoresAcrossLaunches() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SilkBookmarkTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "com.isaacheung.silk.tests.bookmark.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bookmarkStore = DocumentBookmarkStore(suiteName: suiteName)
+        let fileURL = tempDir.appendingPathComponent("experiment.py")
+        try "result = 2 + 2\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let firstLaunch = IDEStore(bootsAutomatically: false, documentBookmarkStore: bookmarkStore)
+        firstLaunch.loadDocument(text: "result = 2 + 2\n", name: fileURL.lastPathComponent, url: fileURL)
+        #expect(firstLaunch.documentURL == fileURL)
+
+        // Simulate app relaunch with the same bookmark store.
+        let relaunch = IDEStore(bootsAutomatically: false, documentBookmarkStore: bookmarkStore)
+        #expect(relaunch.documentName == "experiment.py")
+        #expect(relaunch.documentURL?.standardizedFileURL == fileURL.standardizedFileURL)
+        #expect(relaunch.source == "result = 2 + 2\n")
+        #expect(!relaunch.hasUnsavedChanges)
+    }
+
+    @Test func workspaceFileStoragePersistsAndRejectsPathTraversal() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SilkWorkspaceFilesTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storage = WorkspaceFileStorage(directoryURL: tempDir)
+        storage.save(named: "b.csv", data: Data("col\n2\n".utf8))
+        storage.save(named: "a.csv", data: Data("col\n1\n".utf8))
+
+        // Path traversal / nested path names must be ignored.
+        storage.save(named: "../evil.txt", data: Data("nope".utf8))
+        storage.save(named: "nested/file.csv", data: Data("nope".utf8))
+        storage.save(named: "..", data: Data("nope".utf8))
+        storage.save(named: ".", data: Data("nope".utf8))
+
+        let loaded = storage.loadAll()
+        #expect(loaded.map(\.name) == ["a.csv", "b.csv"])
+        #expect(String(data: loaded[0].data, encoding: .utf8) == "col\n1\n")
+        #expect(String(data: loaded[1].data, encoding: .utf8) == "col\n2\n")
+
+        storage.delete(named: "a.csv")
+        #expect(storage.loadAll().map(\.name) == ["b.csv"])
     }
 }
 

@@ -26,8 +26,8 @@ struct PlotExplorerView: View {
         }
         .background(IDEPalette.consoleBackground)
         .onAppear(perform: syncSelection)
-        .onChange(of: store.plots.count) { _, _ in
-            syncSelection()
+        .onChange(of: store.plots.last?.id) { _, latestID in
+            selection = latestID
         }
     }
 

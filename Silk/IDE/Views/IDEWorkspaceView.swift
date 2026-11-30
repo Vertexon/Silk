@@ -101,12 +101,20 @@ struct IDEWorkspaceView: View {
             PrivacyPolicyView()
         }
         .alert("File Error", isPresented: Binding(
-            get: { fileError != nil },
-            set: { if !$0 { fileError = nil } }
+            get: { (fileError ?? store.documentError) != nil },
+            set: {
+                if !$0 {
+                    fileError = nil
+                    store.documentError = nil
+                }
+            }
         )) {
-            Button("OK", role: .cancel) { fileError = nil }
+            Button("OK", role: .cancel) {
+                fileError = nil
+                store.documentError = nil
+            }
         } message: {
-            Text(fileError ?? "")
+            Text(fileError ?? store.documentError ?? "")
         }
     }
 
@@ -129,8 +137,8 @@ struct IDEWorkspaceView: View {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
             do {
-                let text = try String(contentsOf: url, encoding: .utf8)
-                store.loadDocument(text: text, name: url.lastPathComponent)
+                let text = try DocumentBookmarkStore.readUTF8(from: url)
+                store.loadDocument(text: text, name: url.lastPathComponent, url: url)
             } catch {
                 fileError = error.localizedDescription
             }
@@ -143,16 +151,18 @@ struct IDEWorkspaceView: View {
     private func handleSave(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            store.markDocumentSaved(name: url.lastPathComponent)
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            store.markDocumentSaved(name: url.lastPathComponent, url: url)
         case .failure(let error):
             fileError = error.localizedDescription
         }
     }
 }
 
-/// Top-right overflow menu hosting editor settings, layout picker, overflow
-/// variable actions, and kernel controls. Embedded directly into the single
-/// top panel header row to maximize workspace height.
+/// Top-right overflow menu hosting file actions, editor settings, layout picker,
+/// overflow variable actions, and kernel controls. Embedded directly into the
+/// single top panel header row to maximize workspace height.
 struct IDEOptionsMenu: View {
     @Environment(IDEStore.self) private var store
     @AppStorage(IDEPreferences.paneAxis) private var paneAxisPreference = SplitAxisPreference.automatic.rawValue
@@ -164,6 +174,26 @@ struct IDEOptionsMenu: View {
 
     var body: some View {
         Menu {
+            Section("File") {
+                Button {
+                    store.isPresentingOpenDocument = true
+                } label: {
+                    Label("Open…", systemImage: "folder")
+                }
+
+                Button {
+                    store.saveDocument()
+                } label: {
+                    Label("Save", systemImage: "square.and.arrow.down")
+                }
+
+                Button {
+                    store.isPresentingSaveDocument = true
+                } label: {
+                    Label("Save As…", systemImage: "square.and.arrow.down.on.square")
+                }
+            }
+
             Section("Editor") {
                 // Native Toggle menu items reserve a leading checkmark
                 // gutter, which indents this section away from the others.

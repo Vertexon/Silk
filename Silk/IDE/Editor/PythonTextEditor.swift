@@ -66,6 +66,10 @@ nonisolated enum EditorTextHelpers {
 
         let pairs: [String: String] = ["(": ")", "[": "]", "{": "}"]
         if let closer = pairs[text] {
+            let nextUnit: unichar? = range.location < existing.length
+                ? existing.character(at: range.location)
+                : nil
+            guard allowsAutoCloseBefore(nextUnit) else { return nil }
             return .insert(text + closer, caretOffset: range.location + 1)
         }
 
@@ -79,14 +83,33 @@ nonisolated enum EditorTextHelpers {
         return nil
     }
 
+    /// Auto-closing is only appropriate when the caret sits before end-of-line,
+    /// whitespace, or a closing/separating delimiter — never directly before
+    /// content such as an identifier, literal, operator, or another opener.
+    private static func allowsAutoCloseBefore(_ nextUnit: unichar?) -> Bool {
+        guard let unit = nextUnit else { return true }
+        switch unit {
+        case 0x20, 0x09, 0x0A, 0x0D, // space, tab, LF, CR
+             0x29, 0x5D, 0x7D,       // ), ], }
+             0x2C, 0x3A, 0x3B:       // ,, :, ;
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func quoteEdit(_ quote: String, in existing: NSString, at location: Int) -> EditorAutoCloseEdit? {
-        let next = location < existing.length
-            ? existing.substring(with: NSRange(location: location, length: 1))
-            : ""
+        let nextUnit: unichar? = location < existing.length
+            ? existing.character(at: location)
+            : nil
+        let next = nextUnit.flatMap(UnicodeScalar.init).map(String.init) ?? ""
 
         if next == quote {
             return .moveCaret(location + 1)
         }
+
+        // Don't auto-close a quote directly before existing content.
+        guard allowsAutoCloseBefore(nextUnit) else { return nil }
 
         let previous = location > 0
             ? existing.substring(with: NSRange(location: location - 1, length: 1))

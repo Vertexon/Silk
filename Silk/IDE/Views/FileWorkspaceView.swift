@@ -110,7 +110,7 @@ struct FileWorkspaceView: View {
                     .foregroundStyle(IDEPalette.secondaryText)
             }
 
-            Text("Read imported files by name: np.genfromtxt(\"data.csv\") or open(\"notes.txt\"). Files reset when Python restarts.")
+            Text("Read imported files by name: np.genfromtxt(\"data.csv\") or open(\"notes.txt\"). Imported files stay attached across restarts.")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(IDEPalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)

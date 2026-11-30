@@ -34,6 +34,8 @@ final class IDEStore {
     var selectedTab: InspectorTab = .console
     var runSequence = 0
     var documentName = "temp.py"
+    var documentURL: URL?
+    var documentError: String?
     var errorLine: Int?
     var lastErrorMessage: String?
     var files: [WorkspaceFile] = []
@@ -59,6 +61,8 @@ final class IDEStore {
     }
 
     @ObservationIgnored let engine: PyodideEngine
+    @ObservationIgnored private let documentBookmarkStore: DocumentBookmarkStore?
+    @ObservationIgnored private let workspaceFileStorage: WorkspaceFileStorage?
     @ObservationIgnored private let maxPlots = 24
     @ObservationIgnored private var plotGeneration = 0
     @ObservationIgnored private var documentationCache: [DocumentationCacheKey: SymbolHelp] = [:]
@@ -67,14 +71,32 @@ final class IDEStore {
 
     // MARK: Init
 
-    init(bootsAutomatically: Bool = true, configuration: PyodideConfiguration? = nil) {
+    init(
+        bootsAutomatically: Bool = true,
+        configuration: PyodideConfiguration? = nil,
+        documentBookmarkStore: DocumentBookmarkStore? = nil,
+        workspaceFileStorage: WorkspaceFileStorage? = nil
+    ) {
         IDEPreferences.migrateIfNeeded()
         self.usesLiveRuntime = bootsAutomatically
         self.engine = PyodideEngine(configuration: configuration ?? .live)
-        self.source = Self.starterSource
-        self.savedSource = Self.starterSource
-        self.lineCount = Self.starterSource.logicalLineCount
-        self.hasUnsavedChanges = false
+        let resolvedBookmarkStore = documentBookmarkStore ?? (bootsAutomatically ? DocumentBookmarkStore() : nil)
+        self.documentBookmarkStore = resolvedBookmarkStore
+        self.workspaceFileStorage = workspaceFileStorage ?? (bootsAutomatically ? WorkspaceFileStorage.live : nil)
+
+        if let restored = resolvedBookmarkStore?.restoreDocument() {
+            self.source = restored.text
+            self.savedSource = restored.text
+            self.documentName = restored.url.lastPathComponent
+            self.documentURL = restored.url
+            self.lineCount = restored.text.logicalLineCount
+            self.hasUnsavedChanges = false
+        } else {
+            self.source = Self.starterSource
+            self.savedSource = Self.starterSource
+            self.lineCount = Self.starterSource.logicalLineCount
+            self.hasUnsavedChanges = false
+        }
 
         if bootsAutomatically {
             engine.onEvent = { [weak self] event in
@@ -138,24 +160,61 @@ final class IDEStore {
         documentationCache.removeAll()
         cursor = EditorCursor()
         consoleBuffer.flush()
-        append(.system, "Restarting the Python runtime. Variables, files and figures were cleared.")
+        append(.system, "Restarting the Python runtime. Variables and figures were cleared.")
         runtime = .booting(detail: "Restarting Python...")
         engine.restart()
     }
 
-    func loadDocument(text: String, name: String) {
+    func loadDocument(text: String, name: String, url: URL? = nil) {
         source = text
         savedSource = text
         documentName = name
+        documentURL = url
+        if let url {
+            documentBookmarkStore?.saveBookmark(for: url)
+        } else {
+            documentBookmarkStore?.clearBookmark()
+        }
         cursor = EditorCursor()
         errorLine = nil
         lastErrorMessage = nil
         append(.system, "Opened \(name).")
     }
 
-    func markDocumentSaved(name: String) {
+    func markDocumentSaved(name: String, url: URL? = nil) {
         documentName = name
         savedSource = source
+        if let url {
+            documentURL = url
+            documentBookmarkStore?.saveBookmark(for: url)
+        }
+        append(.system, "Saved \(name).")
+    }
+
+    /// Saves directly back to the attached file without opening a save dialog.
+    /// Falls back to the Save As dialog when no file is attached yet or if the
+    /// attached file is missing/read-only.
+    func saveDocument() {
+        guard let url = documentURL else {
+            isPresentingSaveDocument = true
+            return
+        }
+
+        do {
+            try DocumentBookmarkStore.writeUTF8(source, to: url)
+            documentName = url.lastPathComponent
+            savedSource = source
+            documentBookmarkStore?.saveBookmark(for: url)
+            append(.system, "Saved \(documentName).")
+        } catch {
+            if DocumentBookmarkStore.shouldFallbackToSaveDialog(for: error) {
+                documentURL = nil
+                documentBookmarkStore?.clearBookmark()
+                isPresentingSaveDocument = true
+            } else {
+                documentError = error.localizedDescription
+            }
+        }
     }
 
     func clearVariables() {
@@ -259,6 +318,7 @@ final class IDEStore {
                     problems.append(operation.error ?? "Could not import \(url.lastPathComponent).")
                     continue
                 }
+                workspaceFileStorage?.save(named: url.lastPathComponent, data: data)
             } catch {
                 problems.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
@@ -285,6 +345,19 @@ final class IDEStore {
         let result = await engine.deleteFile(named: name)
         if result?.ok != true {
             fileError = result?.error ?? "Could not delete \(name)."
+        } else {
+            workspaceFileStorage?.delete(named: name)
+        }
+        await refreshFiles()
+    }
+
+    private func restorePersistedWorkspaceFiles() async {
+        guard runtime.isReady, let storage = workspaceFileStorage else { return }
+        let persisted = storage.loadAll()
+        guard !persisted.isEmpty else { return }
+
+        for item in persisted {
+            _ = await engine.writeFile(named: item.name, data: item.data)
         }
         await refreshFiles()
     }
@@ -359,7 +432,6 @@ final class IDEStore {
                 await MainActor.run { [weak self] in
                     guard let self, self.plotGeneration == generation else { return }
                     self.plots = Array((self.plots + decoded).suffix(self.maxPlots))
-                    self.selectedTab = .plots
                 }
             }
         }
@@ -389,6 +461,11 @@ final class IDEStore {
         case .ready(let version, let packages):
             runtime = .ready(version: version, packages: packages)
             append(.success, "Python \(version) ready · \(packages.joined(separator: ", "))")
+            if usesLiveRuntime {
+                Task { @MainActor [weak self] in
+                    await self?.restorePersistedWorkspaceFiles()
+                }
+            }
 
         case .status(let detail):
             if !runtime.isReady {
