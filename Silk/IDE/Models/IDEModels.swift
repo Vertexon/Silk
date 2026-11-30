@@ -1,6 +1,26 @@
 import Foundation
 import SwiftUI
 
+// MARK: - Preferences
+
+enum IDEPreferences {
+    static let paneAxis = "Silk.paneAxis"
+    static let legacyPaneAxis = "Spyder.paneAxis"
+    static let autoCloseBrackets = "Silk.autoCloseBrackets"
+    static let autoCloseQuotes = "Silk.autoCloseQuotes"
+    static let autoComplete = "Silk.autoComplete"
+    static let autoInsertColons = "Silk.autoInsertColons"
+    static let autoIndent = "Silk.autoIndent"
+
+    static func migrateIfNeeded(defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: paneAxis) == nil,
+           let legacy = defaults.string(forKey: legacyPaneAxis) {
+            defaults.set(legacy, forKey: paneAxis)
+            defaults.removeObject(forKey: legacyPaneAxis)
+        }
+    }
+}
+
 // MARK: - Runtime lifecycle
 
 enum RuntimeState: Equatable {
@@ -73,8 +93,78 @@ struct PythonVariable: Identifiable, Hashable, Sendable {
     var id: String { name }
 
     /// `numpy.ndarray` becomes `ndarray` for the compact type badge.
-    var displayType: String {
+    nonisolated var displayType: String {
         typeName.split(separator: ".").last.map(String.init) ?? typeName
+    }
+
+    /// Numeric element count derived from `shape`, used for size-based sorting.
+    nonisolated var sortSizeHint: Int {
+        if shape.hasPrefix("len ") {
+            return Int(shape.dropFirst(4)) ?? 0
+        }
+        if shape.contains("x") {
+            let dims = shape.split(separator: "x").compactMap { Int($0) }
+            guard !dims.isEmpty else { return 0 }
+            return dims.reduce(1) { acc, dim in
+                let (product, overflow) = acc.multipliedReportingOverflow(by: dim)
+                return overflow ? Int.max : product
+            }
+        }
+        if shape == "-" || shape == "—" || shape == "scalar" {
+            return 1
+        }
+        return Int(shape) ?? 0
+    }
+
+    nonisolated static func filterAndSort(
+        _ variables: [PythonVariable],
+        query: String,
+        option: VariableSortOption,
+        ascending: Bool
+    ) -> [PythonVariable] {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let base: [PythonVariable]
+        if trimmed.isEmpty {
+            base = variables
+        } else {
+            base = variables.filter { variable in
+                variable.name.localizedCaseInsensitiveContains(trimmed)
+                    || variable.typeName.localizedCaseInsensitiveContains(trimmed)
+                    || variable.summary.localizedCaseInsensitiveContains(trimmed)
+            }
+        }
+
+        let sorted: [PythonVariable]
+        switch option {
+        case .name:
+            sorted = base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .type:
+            // Schwartzian transform avoids recomputing `displayType` per comparison.
+            sorted = base
+                .map { ($0, $0.displayType) }
+                .sorted { lhs, rhs in
+                    if lhs.1 == rhs.1 {
+                        return lhs.0.name.localizedStandardCompare(rhs.0.name) == .orderedAscending
+                    }
+                    return lhs.1.localizedStandardCompare(rhs.1) == .orderedAscending
+                }
+                .map(\.0)
+        case .size:
+            // Precompute `sortSizeHint` once per item instead of inside the O(n log n) comparator.
+            sorted = base
+                .map { ($0, $0.sortSizeHint) }
+                .sorted { lhs, rhs in
+                    if lhs.1 == rhs.1 {
+                        return lhs.0.name.localizedStandardCompare(rhs.0.name) == .orderedAscending
+                    }
+                    return lhs.1 < rhs.1
+                }
+                .map(\.0)
+        case .value:
+            sorted = base.sorted { $0.summary.localizedStandardCompare($1.summary) == .orderedAscending }
+        }
+
+        return ascending ? sorted : Array(sorted.reversed())
     }
 }
 
@@ -152,7 +242,7 @@ struct SymbolHelp: Identifiable, Sendable {
 
 // MARK: - Console
 
-enum ConsoleLineLevel: String, Sendable {
+nonisolated enum ConsoleLineLevel: String, Sendable {
     case input
     case stdout
     case stderr
@@ -163,7 +253,7 @@ enum ConsoleLineLevel: String, Sendable {
     case fileHint
 }
 
-struct ConsoleLine: Identifiable, Sendable {
+nonisolated struct ConsoleLine: Identifiable, Sendable {
     let id: UUID
     let level: ConsoleLineLevel
     let text: String
@@ -179,7 +269,7 @@ struct ConsoleLine: Identifiable, Sendable {
 
 // MARK: - Plots
 
-struct PlotSnapshot: Identifiable {
+struct PlotSnapshot: Identifiable, @unchecked Sendable {
     let id: UUID
     let figureNumber: Int
     let pixelWidth: Int
@@ -187,7 +277,7 @@ struct PlotSnapshot: Identifiable {
     let createdAt: Date
     let image: PlatformImage?
 
-    init?(payload: PlotPayload, figureNumber: Int, createdAt: Date = .now) {
+    nonisolated init?(payload: PlotPayload, figureNumber: Int, createdAt: Date = .now) {
         guard
             let data = Data(base64Encoded: payload.png),
             let image = PlatformImage(data: data)
@@ -348,16 +438,74 @@ enum OutputChannel {
     case stderr
 }
 
-// MARK: - String helpers
+// MARK: - Line index & String helpers
+
+/// Precomputed UTF-16 line-start offsets for O(log L) caret/gutter lookups and O(1) line counts.
+nonisolated struct LineIndex: Equatable, Sendable {
+    /// 0-based UTF-16 offset of the first code unit of each 1-based logical line.
+    let lineStarts: [Int]
+    let utf16Length: Int
+
+    init(text: String) {
+        var starts = [0]
+        var offset = 0
+        for unit in text.utf16 {
+            offset += 1
+            if unit == 0x0A {
+                starts.append(offset)
+            }
+        }
+        self.lineStarts = starts
+        self.utf16Length = offset
+    }
+
+    var lineCount: Int { lineStarts.count }
+
+    /// 1-based line number containing `utf16Offset`.
+    func line(atUTF16Offset offset: Int) -> Int {
+        let clamped = min(max(offset, 0), utf16Length)
+        var low = 0
+        var high = lineStarts.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if lineStarts[mid] <= clamped {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        return low + 1
+    }
+
+    /// 1-based `(line, column)` pair for `utf16Offset`.
+    func lineAndColumn(atUTF16Offset offset: Int) -> (line: Int, column: Int) {
+        let clamped = min(max(offset, 0), utf16Length)
+        let line = line(atUTF16Offset: clamped)
+        let column = clamped - lineStarts[line - 1] + 1
+        return (line, column)
+    }
+
+    /// UTF-16 `NSRange` of a 1-based line, excluding its trailing newline.
+    func range(forLine line: Int) -> NSRange? {
+        guard line >= 1, line <= lineStarts.count else { return nil }
+        let start = lineStarts[line - 1]
+        let end = line < lineStarts.count ? lineStarts[line] - 1 : utf16Length
+        return NSRange(location: start, length: max(0, end - start))
+    }
+}
 
 extension String {
-    /// Number of logical lines, never less than one.
-    var logicalLineCount: Int {
-        max(1, reduce(0) { $1 == "\n" ? $0 + 1 : $0 })
+    /// Number of logical lines (1 + count of `\n`), never less than one.
+    nonisolated var logicalLineCount: Int {
+        var count = 1
+        for byte in utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
     }
 
     /// Extracts a single 1-based line, used by "Run Line".
-    func line(number: Int) -> String? {
+    nonisolated func line(number: Int) -> String? {
         guard number > 0 else { return nil }
         var currentLine = 1
         var start = startIndex

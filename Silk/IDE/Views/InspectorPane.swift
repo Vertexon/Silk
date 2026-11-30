@@ -24,7 +24,7 @@ struct InspectorPane: View {
 
                     switch compactSection {
                     case .variables:
-                        VariableExplorerView(layout: layout)
+                        VariableExplorerView(layout: layout, showsOptionsMenu: false)
                     case .console:
                         ConsolePanel()
                     case .plots:
@@ -39,7 +39,7 @@ struct InspectorPane: View {
                     trailingMinimum: 160,
                     handleThickness: 14
                 ) {
-                    VariableExplorerView(layout: layout)
+                    VariableExplorerView(layout: layout, showsOptionsMenu: true)
                 } trailing: {
                     ConsolePlotPanel()
                 }

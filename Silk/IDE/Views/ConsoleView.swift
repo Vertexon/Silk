@@ -33,9 +33,9 @@ struct ConsoleView: View {
                 }
             }
             .defaultScrollAnchor(.bottom)
-            .onChange(of: store.console.count) { _, _ in
-                guard let last = store.console.last else { return }
-                proxy.scrollTo(last.id, anchor: .bottom)
+            .onChange(of: store.console.last?.id) { _, lastID in
+                guard let lastID else { return }
+                proxy.scrollTo(lastID, anchor: .bottom)
             }
         }
         .background(IDEPalette.consoleBackground)

@@ -28,16 +28,17 @@ final class PyodideEngine: NSObject {
 
     let configuration: PyodideConfiguration
 
+    private struct PendingRequest {
+        let continuation: CheckedContinuation<BridgeMessage?, Never>
+        let timeoutTask: Task<Void, Never>
+    }
+
     private var webView: WKWebView?
     private var isReady = false
     private var bootRequested = false
     private var watchdog: Task<Void, Never>?
     private var hasLoadedDocument = false
-    private var previewContinuations: [String: CheckedContinuation<VariablePreview?, Never>] = [:]
-    private var helpContinuations: [String: CheckedContinuation<SymbolHelp?, Never>] = [:]
-    private var fileListContinuations: [String: CheckedContinuation<[WorkspaceFile]?, Never>] = [:]
-    private var fileDataContinuations: [String: CheckedContinuation<Data?, Never>] = [:]
-    private var fileOperationContinuations: [String: CheckedContinuation<FileOperationResult?, Never>] = [:]
+    private var pendingRequests: [String: PendingRequest] = [:]
 
     init(configuration: PyodideConfiguration? = nil) {
         self.configuration = configuration ?? .live
@@ -92,6 +93,7 @@ final class PyodideEngine: NSObject {
     /// Reloads the host page, which tears down Pyodide and its Python state.
     func restart() {
         watchdog?.cancel()
+        watchdog = nil
         cancelPendingRequests()
         isReady = false
         bootRequested = false
@@ -111,7 +113,7 @@ final class PyodideEngine: NSObject {
         }
     }
 
-    // MARK: Requests
+    // MARK: Fire-and-forget requests
 
     func execute(requestId: String, code: String) {
         guard isReady, let webView else {
@@ -126,43 +128,6 @@ final class PyodideEngine: NSObject {
         send(function: "refresh", payload: ["id": requestId], to: webView)
     }
 
-    /// Reads a structured page for the variable explorer sheet.
-    func previewVariable(named name: String) async -> VariablePreview? {
-        guard isReady, let webView else { return nil }
-        let requestId = UUID().uuidString
-
-        return await withCheckedContinuation { continuation in
-            previewContinuations[requestId] = continuation
-            send(function: "preview", payload: ["id": requestId, "name": name], to: webView)
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(8))
-                self?.finishPreview(requestId: requestId, preview: nil)
-            }
-        }
-    }
-
-    /// Fetches signature and docstring for a dotted symbol. `source` supplies
-    /// the editor's imports so aliases resolve before the cell has run.
-    func documentation(for symbol: String, source: String) async -> SymbolHelp? {
-        guard isReady, let webView else { return nil }
-        let requestId = UUID().uuidString
-
-        return await withCheckedContinuation { continuation in
-            helpContinuations[requestId] = continuation
-            send(
-                function: "help",
-                payload: ["id": requestId, "symbol": symbol, "source": source],
-                to: webView
-            )
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(8))
-                self?.finishHelp(requestId: requestId, help: nil)
-            }
-        }
-    }
-
     func deleteVariable(named name: String) {
         guard isReady, let webView else { return }
         send(
@@ -172,135 +137,146 @@ final class PyodideEngine: NSObject {
         )
     }
 
-    // MARK: Workspace files
-
     func clearVariables() {
         guard isReady, let webView else { return }
         send(function: "clearVariables", payload: ["id": UUID().uuidString], to: webView)
     }
 
+    // MARK: Async request/response queries
+
+    /// Reads a structured page for the variable explorer sheet.
+    func previewVariable(named name: String) async -> VariablePreview? {
+        guard let message = await sendRequest(
+            function: "preview",
+            payload: ["name": name],
+            timeout: .seconds(8)
+        ) else { return nil }
+        return message.preview.flatMap(VariablePreview.init(payload:))
+    }
+
+    /// Fetches signature and docstring for a dotted symbol. `source` supplies
+    /// the editor's imports so aliases resolve before the cell has run.
+    func documentation(for symbol: String, source: String) async -> SymbolHelp? {
+        guard let message = await sendRequest(
+            function: "help",
+            payload: ["symbol": symbol, "source": source],
+            timeout: .seconds(8)
+        ) else { return nil }
+        return message.help.flatMap(SymbolHelp.init(payload:))
+    }
+
+    /// Queries the live Python runtime for Spyder-style completions at the
+    /// given context (members, imports, call keyword arguments, or globals).
+    func completions(
+        source: String,
+        line: Int,
+        column: Int,
+        triggerKind: String,
+        expression: String,
+        prefix: String
+    ) async -> [CompletionItem]? {
+        guard let message = await sendRequest(
+            function: "complete",
+            payload: [
+                "source": source,
+                "line": line,
+                "column": column,
+                "triggerKind": triggerKind,
+                "expression": expression,
+                "prefix": prefix,
+            ],
+            timeout: .seconds(2)
+        ) else { return nil }
+        return (message.items ?? []).compactMap(CompletionItem.init(payload:))
+    }
+
     func listFiles() async -> [WorkspaceFile]? {
-        guard isReady, let webView else { return nil }
-        let requestId = UUID().uuidString
-
-        return await withCheckedContinuation { continuation in
-            fileListContinuations[requestId] = continuation
-            send(function: "listFiles", payload: ["id": requestId], to: webView)
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(10))
-                self?.finishFileList(requestId: requestId, files: nil)
-            }
+        guard let message = await sendRequest(
+            function: "listFiles",
+            timeout: .seconds(10)
+        ) else { return nil }
+        if message.error != nil { return nil }
+        return (message.files ?? []).compactMap { payload -> WorkspaceFile? in
+            guard let name = payload.name, !name.isEmpty else { return nil }
+            return WorkspaceFile(name: name, byteCount: payload.size ?? 0)
         }
     }
 
     func writeFile(named name: String, data: Data) async -> FileOperationResult? {
-        guard isReady, let webView else { return nil }
-        let requestId = UUID().uuidString
-
-        return await withCheckedContinuation { continuation in
-            fileOperationContinuations[requestId] = continuation
-            send(
-                function: "writeFile",
-                payload: [
-                    "id": requestId,
-                    "name": name,
-                    "base64": data.base64EncodedString(),
-                ],
-                to: webView
-            )
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(25))
-                self?.finishFileOperation(requestId: requestId, result: nil)
-            }
-        }
+        guard let message = await sendRequest(
+            function: "writeFile",
+            payload: [
+                "name": name,
+                "base64": data.base64EncodedString(),
+            ],
+            timeout: .seconds(25)
+        ) else { return nil }
+        return FileOperationResult(
+            ok: message.ok ?? false,
+            size: message.size ?? 0,
+            error: message.error
+        )
     }
 
     func readFile(named name: String) async -> Data? {
-        guard isReady, let webView else { return nil }
-        let requestId = UUID().uuidString
-
-        return await withCheckedContinuation { continuation in
-            fileDataContinuations[requestId] = continuation
-            send(function: "readFile", payload: ["id": requestId, "name": name], to: webView)
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(25))
-                self?.finishFileData(requestId: requestId, data: nil)
-            }
-        }
+        guard let message = await sendRequest(
+            function: "readFile",
+            payload: ["name": name],
+            timeout: .seconds(25)
+        ) else { return nil }
+        if let error = message.error, !error.isEmpty { return nil }
+        return message.base64.flatMap { Data(base64Encoded: $0) }
     }
 
     func deleteFile(named name: String) async -> FileOperationResult? {
+        guard let message = await sendRequest(
+            function: "deleteFile",
+            payload: ["name": name],
+            timeout: .seconds(10)
+        ) else { return nil }
+        return FileOperationResult(
+            ok: message.ok ?? false,
+            size: message.size ?? 0,
+            error: message.error
+        )
+    }
+
+    private func sendRequest(
+        function: String,
+        payload: [String: Any] = [:],
+        timeout: Duration
+    ) async -> BridgeMessage? {
         guard isReady, let webView else { return nil }
         let requestId = UUID().uuidString
+        var fullPayload = payload
+        fullPayload["id"] = requestId
 
         return await withCheckedContinuation { continuation in
-            fileOperationContinuations[requestId] = continuation
-            send(function: "deleteFile", payload: ["id": requestId, "name": name], to: webView)
-
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(10))
-                self?.finishFileOperation(requestId: requestId, result: nil)
+            let timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                self?.resolveRequest(requestId, with: nil)
             }
+            pendingRequests[requestId] = PendingRequest(
+                continuation: continuation,
+                timeoutTask: timeoutTask
+            )
+            send(function: function, payload: fullPayload, to: webView, failRequestId: requestId)
         }
     }
 
-    private func finishFileList(requestId: String, files: [WorkspaceFile]?) {
-        guard let continuation = fileListContinuations.removeValue(forKey: requestId) else { return }
-        continuation.resume(returning: files)
-    }
-
-    private func finishFileData(requestId: String, data: Data?) {
-        guard let continuation = fileDataContinuations.removeValue(forKey: requestId) else { return }
-        continuation.resume(returning: data)
-    }
-
-    private func finishFileOperation(requestId: String, result: FileOperationResult?) {
-        guard let continuation = fileOperationContinuations.removeValue(forKey: requestId) else { return }
-        continuation.resume(returning: result)
-    }
-
-    private func finishPreview(requestId: String, preview: VariablePreview?) {
-        guard let continuation = previewContinuations.removeValue(forKey: requestId) else { return }
-        continuation.resume(returning: preview)
-    }
-
-    private func finishHelp(requestId: String, help: SymbolHelp?) {
-        guard let continuation = helpContinuations.removeValue(forKey: requestId) else { return }
-        continuation.resume(returning: help)
+    private func resolveRequest(_ requestId: String, with message: BridgeMessage?) {
+        guard let pending = pendingRequests.removeValue(forKey: requestId) else { return }
+        pending.timeoutTask.cancel()
+        pending.continuation.resume(returning: message)
     }
 
     private func cancelPendingRequests() {
-        let previews = previewContinuations
-        previewContinuations.removeAll()
-        for continuation in previews.values {
-            continuation.resume(returning: nil)
-        }
-
-        let helps = helpContinuations
-        helpContinuations.removeAll()
-        for continuation in helps.values {
-            continuation.resume(returning: nil)
-        }
-
-        let fileLists = fileListContinuations
-        fileListContinuations.removeAll()
-        for continuation in fileLists.values {
-            continuation.resume(returning: nil)
-        }
-
-        let fileData = fileDataContinuations
-        fileDataContinuations.removeAll()
-        for continuation in fileData.values {
-            continuation.resume(returning: nil)
-        }
-
-        let fileOperations = fileOperationContinuations
-        fileOperationContinuations.removeAll()
-        for continuation in fileOperations.values {
-            continuation.resume(returning: nil)
+        let requests = pendingRequests
+        pendingRequests.removeAll()
+        for pending in requests.values {
+            pending.timeoutTask.cancel()
+            pending.continuation.resume(returning: nil)
         }
     }
 
@@ -329,7 +305,12 @@ final class PyodideEngine: NSObject {
         }
     }
 
-    private func send(function: String, payload: [String: Any], to webView: WKWebView) {
+    private func send(
+        function: String,
+        payload: [String: Any],
+        to webView: WKWebView,
+        failRequestId: String? = nil
+    ) {
         do {
             let data = try JSONSerialization.data(withJSONObject: payload)
             guard let json = String(data: data, encoding: .utf8) else {
@@ -341,11 +322,19 @@ final class PyodideEngine: NSObject {
                 do {
                     _ = try await webView.evaluateJavaScript(script)
                 } catch {
-                    self?.onEvent?(.failure("JavaScript bridge error: \(error.localizedDescription)"))
+                    if let failRequestId {
+                        self?.resolveRequest(failRequestId, with: nil)
+                    } else {
+                        self?.onEvent?(.failure("JavaScript bridge error: \(error.localizedDescription)"))
+                    }
                 }
             }
         } catch {
-            onEvent?(.failure(error.localizedDescription))
+            if let failRequestId {
+                resolveRequest(failRequestId, with: nil)
+            } else {
+                onEvent?(.failure(error.localizedDescription))
+            }
         }
     }
 
@@ -402,47 +391,15 @@ final class PyodideEngine: NSObject {
         case "workspace":
             onEvent?(.workspace((message.variables ?? []).map(PythonVariable.init(payload:))))
 
-        case "preview":
+        case "preview", "help", "completions", "files", "fileData", "fileOperation":
             guard let requestId = message.id else { break }
-            let preview = message.preview.flatMap(VariablePreview.init(payload:))
-            finishPreview(requestId: requestId, preview: preview)
-
-        case "help":
-            guard let requestId = message.id else { break }
-            let help = message.help.flatMap(SymbolHelp.init(payload:))
-            finishHelp(requestId: requestId, help: help)
+            resolveRequest(requestId, with: message)
 
         case "variableDeleted":
             onEvent?(.variableDeleted(name: message.name ?? "", removed: message.removed ?? false))
 
         case "variablesCleared":
             onEvent?(.variablesCleared(count: message.count ?? 0))
-
-        case "files":
-            guard let requestId = message.id else { break }
-            if message.error != nil {
-                finishFileList(requestId: requestId, files: nil)
-            } else {
-                let files = (message.files ?? []).compactMap { payload -> WorkspaceFile? in
-                    guard let name = payload.name, !name.isEmpty else { return nil }
-                    return WorkspaceFile(name: name, byteCount: payload.size ?? 0)
-                }
-                finishFileList(requestId: requestId, files: files)
-            }
-
-        case "fileData":
-            guard let requestId = message.id else { break }
-            let data = message.base64.flatMap { Data(base64Encoded: $0) }
-            finishFileData(requestId: requestId, data: data)
-
-        case "fileOperation":
-            guard let requestId = message.id else { break }
-            let result = FileOperationResult(
-                ok: message.ok ?? false,
-                size: message.size ?? 0,
-                error: message.error
-            )
-            finishFileOperation(requestId: requestId, result: result)
 
         case "failure":
             cancelPendingRequests()

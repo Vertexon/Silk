@@ -33,11 +33,13 @@ struct MyApp: App {
                     store.runAll()
                 }
                 .keyboardShortcut(.return, modifiers: [.command])
+                .disabled(!store.runtime.isReady || store.isExecuting)
 
                 Button("Run Line or Selection") {
                     store.runLineOrSelection()
                 }
                 .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(!store.runtime.isReady || store.isExecuting)
 
                 Divider()
 

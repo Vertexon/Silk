@@ -3,7 +3,7 @@ import Foundation
 /// One message posted from JavaScript through `webkit.messageHandlers.spyder`.
 /// Every field except `type` is optional so a single type can describe the
 /// whole bridge protocol.
-struct BridgeMessage: Decodable {
+nonisolated struct BridgeMessage: Decodable, Sendable {
     let type: String
     let id: String?
     let ok: Bool?
@@ -19,6 +19,7 @@ struct BridgeMessage: Decodable {
     let plots: [PlotPayload]?
     let preview: VariablePreviewPayload?
     let help: SymbolHelpPayload?
+    let items: [CompletionItemPayload]?
     let name: String?
     let removed: Bool?
     let files: [FilePayload]?
@@ -26,12 +27,29 @@ struct BridgeMessage: Decodable {
     let size: Int?
     let count: Int?
 
+    private static let decoder = JSONDecoder()
+
+    init?(jsonString: String) {
+        guard let decoded = try? Self.decoder.decode(BridgeMessage.self, from: Data(jsonString.utf8)) else {
+            return nil
+        }
+        self = decoded
+    }
+
     init?(body: Any) {
+        // Fast path: bootstrap.js posts pre-serialized JSON strings so we avoid
+        // WebKit NSDictionary boxing + JSONSerialization re-encoding.
+        if let jsonString = body as? String {
+            self.init(jsonString: jsonString)
+            return
+        }
+
+        // Fallback for raw JS objects.
         guard
             let dictionary = body as? [String: Any],
             dictionary["type"] is String,
             let data = try? JSONSerialization.data(withJSONObject: dictionary),
-            let decoded = try? JSONDecoder().decode(BridgeMessage.self, from: data)
+            let decoded = try? Self.decoder.decode(BridgeMessage.self, from: data)
         else {
             return nil
         }
@@ -39,7 +57,7 @@ struct BridgeMessage: Decodable {
     }
 }
 
-struct VariablePayload: Decodable, Sendable {
+nonisolated struct VariablePayload: Decodable, Sendable {
     let name: String?
     let type: String?
     let shape: String?
@@ -47,14 +65,14 @@ struct VariablePayload: Decodable, Sendable {
     let kind: String?
 }
 
-struct PlotPayload: Decodable, Sendable {
+nonisolated struct PlotPayload: Decodable, Sendable {
     let png: String
     let width: Int?
     let height: Int?
     let figure: Int?
 }
 
-struct VariablePreviewPayload: Decodable, Sendable {
+nonisolated struct VariablePreviewPayload: Decodable, Sendable {
     let name: String?
     let kind: String?
     let columns: [String]?
@@ -66,12 +84,12 @@ struct VariablePreviewPayload: Decodable, Sendable {
     let error: String?
 }
 
-struct FilePayload: Decodable, Sendable {
+nonisolated struct FilePayload: Decodable, Sendable {
     let name: String?
     let size: Int?
 }
 
-struct SymbolHelpPayload: Decodable, Sendable {
+nonisolated struct SymbolHelpPayload: Decodable, Sendable {
     let symbol: String?
     let title: String?
     let signature: String?
@@ -79,3 +97,13 @@ struct SymbolHelpPayload: Decodable, Sendable {
     let doc: String?
     let error: String?
 }
+nonisolated struct CompletionItemPayload: Decodable, Sendable {
+    let label: String?
+    let insertText: String?
+    let kind: String?
+    let detail: String?
+    let signature: String?
+    let doc: String?
+    let priority: Int?
+}
+

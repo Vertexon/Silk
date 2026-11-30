@@ -8,11 +8,25 @@ import Observation
 final class IDEStore {
     // MARK: Observable state
 
-    var source: String
-    var savedSource: String
+    var source: String {
+        didSet {
+            lineCount = source.logicalLineCount
+            hasUnsavedChanges = source != savedSource
+        }
+    }
+
+    var savedSource: String {
+        didSet {
+            hasUnsavedChanges = source != savedSource
+        }
+    }
+
+    private(set) var lineCount: Int
+    private(set) var hasUnsavedChanges = false
+
     var variables: [PythonVariable] = []
     var plots: [PlotSnapshot] = []
-    var console: [ConsoleLine] = []
+    private var consoleBuffer = ConsoleBuffer(maxLines: 2_000)
     var runtime: RuntimeState = .idle
     var isExecuting = false
     var isRefreshingWorkspace = false
@@ -32,27 +46,34 @@ final class IDEStore {
     var variableSortAscending = true
     var hiddenVariableBarActions: VariableBarHiddenActions = []
 
-    /// `false` in previews so no WebKit process is started.
+    /// `false` in previews and unit tests so no WebKit process is started.
     let usesLiveRuntime: Bool
 
     // MARK: Private state
 
+    private struct DocumentationCacheKey: Hashable {
+        let symbol: String
+        let runSequence: Int
+        let importFingerprint: Int
+    }
+
     @ObservationIgnored let engine: PyodideEngine
-    @ObservationIgnored private var stdoutBuffer = ""
-    @ObservationIgnored private var stderrBuffer = ""
-    @ObservationIgnored private let maxConsoleLines = 2_000
     @ObservationIgnored private let maxPlots = 24
-    @ObservationIgnored private var documentationCache: [String: SymbolHelp] = [:]
+    @ObservationIgnored private var plotGeneration = 0
+    @ObservationIgnored private var documentationCache: [DocumentationCacheKey: SymbolHelp] = [:]
     @ObservationIgnored private var lastRunStartLine = 1
     @ObservationIgnored private static let maxFileBytes = 16 * 1024 * 1024
 
     // MARK: Init
 
     init(bootsAutomatically: Bool = true, configuration: PyodideConfiguration? = nil) {
+        IDEPreferences.migrateIfNeeded()
         self.usesLiveRuntime = bootsAutomatically
         self.engine = PyodideEngine(configuration: configuration ?? .live)
         self.source = Self.starterSource
         self.savedSource = Self.starterSource
+        self.lineCount = Self.starterSource.logicalLineCount
+        self.hasUnsavedChanges = false
 
         if bootsAutomatically {
             engine.onEvent = { [weak self] event in
@@ -68,13 +89,9 @@ final class IDEStore {
 
     // MARK: Derived state
 
-    var consoleText: String {
-        console.map(\.text).joined(separator: "\n")
-    }
+    var console: [ConsoleLine] { consoleBuffer.lines }
 
-    var lineCount: Int { source.logicalLineCount }
-
-    var hasUnsavedChanges: Bool { source != savedSource }
+    var consoleText: String { consoleBuffer.joinedText }
 
     // MARK: Commands
 
@@ -86,8 +103,8 @@ final class IDEStore {
     /// containing the caret (Spyder's F9 behaviour).
     func runLineOrSelection() {
         if cursor.hasSelection {
-            let start = max(1, cursor.line - cursor.selectedText.logicalLineCount + 1)
-            execute(cursor.selectedText, startLine: start)
+            // `cursor.line` is the 1-based line of `selectedRange.location` (start of selection).
+            execute(cursor.selectedText, startLine: cursor.line)
             return
         }
 
@@ -111,6 +128,7 @@ final class IDEStore {
     func restartRuntime() {
         isExecuting = false
         variables = []
+        plotGeneration += 1
         plots = []
         files = []
         errorLine = nil
@@ -118,7 +136,7 @@ final class IDEStore {
         fileError = nil
         documentationCache.removeAll()
         cursor = EditorCursor()
-        flushOutputBuffers()
+        consoleBuffer.flush()
         append(.system, "Restarting the Python runtime. Variables, files and figures were cleared.")
         runtime = .booting(detail: "Restarting Python...")
         engine.restart()
@@ -152,17 +170,41 @@ final class IDEStore {
         await engine.previewVariable(named: variable.name)
     }
 
-    /// Returns signature + docstring for a symbol, caching successes per runtime
-    /// session. Failures stay uncached so Docs works once the cell has run.
+    /// Returns signature + docstring for a symbol, caching successes per run
+    /// sequence and import set so edits or re-runs never serve stale docs.
     func documentation(for symbol: String) async -> SymbolHelp? {
-        if let cached = documentationCache[symbol] {
+        let key = DocumentationCacheKey(
+            symbol: symbol,
+            runSequence: runSequence,
+            importFingerprint: TracebackParser.importFingerprint(for: source)
+        )
+        if let cached = documentationCache[key] {
             return cached
         }
         guard let help = await engine.documentation(for: symbol, source: source) else { return nil }
         if help.error == nil {
-            documentationCache[symbol] = help
+            documentationCache[key] = help
         }
         return help
+    }
+
+    /// Queries the live Python runtime for context-aware completions when the
+    /// runtime is ready and idle; returns `[]` otherwise so local static
+    /// completions remain instantaneous.
+    func completions(
+        for context: CompletionContext,
+        line: Int,
+        column: Int
+    ) async -> [CompletionItem] {
+        guard usesLiveRuntime, runtime.isReady, !isExecuting else { return [] }
+        return await engine.completions(
+            source: source,
+            line: line,
+            column: column,
+            triggerKind: context.bridgeTriggerKind,
+            expression: context.bridgeExpression,
+            prefix: context.prefix
+        ) ?? []
     }
 
     func deleteVariable(_ variable: PythonVariable) {
@@ -251,12 +293,11 @@ final class IDEStore {
     }
 
     func clearConsole() {
-        console.removeAll()
-        stdoutBuffer = ""
-        stderrBuffer = ""
+        consoleBuffer.clear()
     }
 
     func clearPlots() {
+        plotGeneration += 1
         plots.removeAll()
     }
 
@@ -280,7 +321,7 @@ final class IDEStore {
         errorLine = nil
         lastErrorMessage = nil
         isExecuting = true
-        flushOutputBuffers()
+        consoleBuffer.flush()
 
         let echo = trimmed
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -295,16 +336,31 @@ final class IDEStore {
     }
 
     private func complete(_ outcome: RunOutcome) {
-        flushOutputBuffers()
+        consoleBuffer.flush()
         isExecuting = false
         variables = outcome.variables
+        documentationCache.removeAll()
 
-        let newPlots = outcome.plots.enumerated().compactMap { index, payload in
-            PlotSnapshot(payload: payload, figureNumber: payload.figure ?? index + 1)
-        }
-        if !newPlots.isEmpty {
-            plots = Array((plots + newPlots).suffix(maxPlots))
-            selectedTab = .plots
+        if !outcome.plots.isEmpty {
+            let payloads = outcome.plots
+            let generation = plotGeneration
+            let timestamp = Date.now
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let decoded = payloads.enumerated().compactMap { index, payload in
+                    PlotSnapshot(
+                        payload: payload,
+                        figureNumber: payload.figure ?? index + 1,
+                        createdAt: timestamp
+                    )
+                }
+                guard !decoded.isEmpty else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.plotGeneration == generation else { return }
+                    self.plots = Array((self.plots + decoded).suffix(self.maxPlots))
+                    self.selectedTab = .plots
+                }
+            }
         }
 
         if outcome.succeeded {
@@ -313,46 +369,21 @@ final class IDEStore {
             append(.system, String(format: "Finished in %.0f ms", outcome.durationMs))
         } else {
             let message = (outcome.errorText ?? "Execution failed.").trimmingCharacters(in: .whitespacesAndNewlines)
-            errorLine = parseErrorLine(in: message)
+            errorLine = TracebackParser.parseErrorLine(in: message, startLine: lastRunStartLine)
             lastErrorMessage = message
             append(.error, message)
-            if Self.isMissingFileError(message) {
+            if TracebackParser.isMissingFileError(message) {
                 append(.fileHint, Self.fileAccessHint)
             }
             append(.system, String(format: "Failed after %.0f ms", outcome.durationMs))
         }
     }
 
-    /// Pyodide cannot read the iPad's Files app, so a missing path is the common
-    /// first-run error. The console answers it with a pointer to Workspace Files.
-    private static func isMissingFileError(_ message: String) -> Bool {
-        message.contains("FileNotFoundError") || message.contains("No such file or directory")
-    }
-
     static let fileAccessHint = "Silk can't access your iPad's files. Add files to the Workspace Files to let Silk use them."
-
-    private func parseErrorLine(in message: String) -> Int? {
-        let patterns = [
-            "\"<spyder-cell>\", line (\\d+)",
-            "line (\\d+)",
-        ]
-        let fullRange = NSRange(message.startIndex..., in: message)
-
-        for pattern in patterns {
-            guard
-                let regex = try? NSRegularExpression(pattern: pattern),
-                let match = regex.firstMatch(in: message, options: [], range: fullRange),
-                let lineRange = Range(match.range(at: 1), in: message),
-                let localLine = Int(message[lineRange])
-            else { continue }
-            return max(1, lastRunStartLine + localLine - 1)
-        }
-        return nil
-    }
 
     // MARK: Event handling
 
-    private func handle(_ event: PyodideEvent) {
+    func handle(_ event: PyodideEvent) {
         switch event {
         case .ready(let version, let packages):
             runtime = .ready(version: version, packages: packages)
@@ -364,7 +395,7 @@ final class IDEStore {
             }
 
         case .output(let channel, let text):
-            appendOutput(text, isError: channel == .stderr)
+            consoleBuffer.appendOutput(text, isError: channel == .stderr)
 
         case .result(let outcome):
             complete(outcome)
@@ -376,7 +407,7 @@ final class IDEStore {
         case .variableDeleted(let name, let removed):
             if removed {
                 variables.removeAll { $0.name == name }
-                documentationCache.removeValue(forKey: name)
+                documentationCache = documentationCache.filter { $0.key.symbol != name }
                 append(.system, "Deleted '\(name)' from the workspace.")
             } else {
                 append(.system, "'\(name)' is no longer defined.")
@@ -390,7 +421,7 @@ final class IDEStore {
             append(.system, count > 0 ? "Removed \(count) variables from the workspace." : "The workspace is already empty.")
 
         case .failure(let message):
-            flushOutputBuffers()
+            consoleBuffer.flush()
             isExecuting = false
             isRefreshingWorkspace = false
             runtime = .failed(message: message)
@@ -403,39 +434,8 @@ final class IDEStore {
 
     // MARK: Console helpers
 
-    private func appendOutput(_ text: String, isError: Bool) {
-        var buffer = isError ? stderrBuffer : stdoutBuffer
-        buffer += text
-
-        var lines = buffer.components(separatedBy: "\n")
-        let remainder = lines.removeLast()
-        for line in lines where !line.isEmpty {
-            append(isError ? .stderr : .stdout, line)
-        }
-
-        if isError {
-            stderrBuffer = remainder
-        } else {
-            stdoutBuffer = remainder
-        }
-    }
-
-    private func flushOutputBuffers() {
-        if !stdoutBuffer.isEmpty {
-            append(.stdout, stdoutBuffer)
-            stdoutBuffer = ""
-        }
-        if !stderrBuffer.isEmpty {
-            append(.stderr, stderrBuffer)
-            stderrBuffer = ""
-        }
-    }
-
     private func append(_ level: ConsoleLineLevel, _ text: String) {
-        console.append(ConsoleLine(level: level, text: text))
-        if console.count > maxConsoleLines {
-            console.removeFirst(console.count - maxConsoleLines)
-        }
+        consoleBuffer.append(level, text)
     }
 
     // MARK: Starter document
@@ -451,11 +451,11 @@ final class IDEStore {
             PythonVariable(name: "y", typeName: "numpy.ndarray", shape: "400", summary: "[0.00000000e+00 1.55424726e-02 2.98072272e-02 ... 1.52927867e-03 8.59213848e-04 3.38788872e-04]", kind: .array),
             PythonVariable(name: "sample", typeName: "dict", shape: "len 2", summary: "{'x': array([0. , 0.01574644, ...]), 'y': array([0. , 0.01541771, ...])}", kind: .dictionary),
         ]
-        console = [
+        consoleBuffer.replaceLines([
             ConsoleLine(level: .success, text: "Python 3.14.0 ready · numpy, matplotlib"),
             ConsoleLine(level: .input, text: "In [1]: print('samples:', x.size)"),
             ConsoleLine(level: .stdout, text: "samples: 400"),
             ConsoleLine(level: .system, text: "Finished in 42 ms"),
-        ]
+        ])
     }
 }

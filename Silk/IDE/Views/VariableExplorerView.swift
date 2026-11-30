@@ -5,24 +5,13 @@ struct VariableExplorerView: View {
 
     /// The split layout currently in effect; drives the toggle's glyph.
     let layout: WorkspaceLayout
+    var showsOptionsMenu: Bool = false
 
-    @AppStorage("Spyder.paneAxis") private var paneAxisPreference = SplitAxisPreference.automatic.rawValue
+    @AppStorage(IDEPreferences.paneAxis) private var paneAxisPreference = SplitAxisPreference.automatic.rawValue
 
     @State private var query = ""
-    @State private var presentedSheet: ExplorerSheet?
+    @State private var inspectedVariable: PythonVariable?
     @State private var showsClearConfirmation = false
-
-    private enum ExplorerSheet: Identifiable {
-        case variable(PythonVariable)
-        case files
-
-        var id: String {
-            switch self {
-            case .variable(let variable): return "variable-\(variable.name)"
-            case .files: return "files"
-            }
-        }
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,6 +32,9 @@ struct VariableExplorerView: View {
                     if !store.hiddenVariableBarActions.contains(.clear) {
                         clearButton
                     }
+                    if showsOptionsMenu {
+                        IDEOptionsMenu()
+                    }
                 }
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -57,13 +49,8 @@ struct VariableExplorerView: View {
             content
         }
         .background(IDEPalette.panel)
-        .sheet(item: $presentedSheet) { sheet in
-            switch sheet {
-            case .variable(let variable):
-                VariableDetailSheet(variable: variable)
-            case .files:
-                FileWorkspaceView()
-            }
+        .sheet(item: $inspectedVariable) { variable in
+            VariableDetailSheet(variable: variable)
         }
         .confirmationDialog(
             "Remove all variables?",
@@ -147,7 +134,7 @@ struct VariableExplorerView: View {
 
     private var filesButton: some View {
         Button {
-            presentedSheet = .files
+            store.isPresentingWorkspaceFiles = true
         } label: {
             Image(systemName: "folder")
                 .ideIconButtonStyle()
@@ -168,13 +155,14 @@ struct VariableExplorerView: View {
     }
 
     /// Drops the least-used actions first so the title and split toggle keep
-    /// their room; the header menu picks up whatever is hidden.
+    /// their room; the options menu picks up whatever is hidden.
     private func updateHiddenActions(for width: CGFloat) {
+        let effectiveWidth = width - (showsOptionsMenu ? 36 : 0)
         var hidden: VariableBarHiddenActions = []
-        if width < 340 { hidden.insert(.clear) }
-        if width < 305 { hidden.insert(.files) }
-        if width < 270 { hidden.insert(.sort) }
-        if width < 235 { hidden.insert(.reload) }
+        if effectiveWidth < 340 { hidden.insert(.clear) }
+        if effectiveWidth < 305 { hidden.insert(.files) }
+        if effectiveWidth < 270 { hidden.insert(.sort) }
+        if effectiveWidth < 235 { hidden.insert(.reload) }
 
         if store.hiddenVariableBarActions != hidden {
             store.hiddenVariableBarActions = hidden
@@ -182,55 +170,12 @@ struct VariableExplorerView: View {
     }
 
     private var filteredVariables: [PythonVariable] {
-        let base: [PythonVariable]
-        if query.trimmingCharacters(in: .whitespaces).isEmpty {
-            base = store.variables
-        } else {
-            base = store.variables.filter { variable in
-                variable.name.localizedCaseInsensitiveContains(query)
-                    || variable.typeName.localizedCaseInsensitiveContains(query)
-                    || variable.summary.localizedCaseInsensitiveContains(query)
-            }
-        }
-
-        let sorted: [PythonVariable]
-        switch store.variableSortOption {
-        case .name:
-            sorted = base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .type:
-            sorted = base.sorted { lhs, rhs in
-                if lhs.displayType == rhs.displayType {
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                }
-                return lhs.displayType.localizedStandardCompare(rhs.displayType) == .orderedAscending
-            }
-        case .size:
-            sorted = base.sorted { lhs, rhs in
-                let left = sizeHint(lhs.shape)
-                let right = sizeHint(rhs.shape)
-                if left == right {
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                }
-                return left < right
-            }
-        case .value:
-            sorted = base.sorted { $0.summary.localizedStandardCompare($1.summary) == .orderedAscending }
-        }
-
-        return store.variableSortAscending ? sorted : Array(sorted.reversed())
-    }
-
-    private func sizeHint(_ shape: String) -> Int {
-        if shape.hasPrefix("len ") {
-            return Int(shape.dropFirst(4)) ?? 0
-        }
-        if shape.contains("x") {
-            return shape.split(separator: "x").compactMap { Int($0) }.reduce(1, *)
-        }
-        if shape == "-" || shape == "scalar" {
-            return 1
-        }
-        return Int(shape) ?? 0
+        PythonVariable.filterAndSort(
+            store.variables,
+            query: query,
+            option: store.variableSortOption,
+            ascending: store.variableSortAscending
+        )
     }
 
     private var searchField: some View {
@@ -273,12 +218,13 @@ struct VariableExplorerView: View {
 
     @ViewBuilder
     private var content: some View {
+        let variables = filteredVariables
         if store.variables.isEmpty {
             EmptyStateView(
                 systemImage: "square.stack.3d.up",
                 title: "No variables yet"
             )
-        } else if filteredVariables.isEmpty {
+        } else if variables.isEmpty {
             EmptyStateView(
                 systemImage: "magnifyingglass",
                 title: "No matches",
@@ -286,9 +232,9 @@ struct VariableExplorerView: View {
             )
         } else {
             List {
-                ForEach(filteredVariables) { variable in
+                ForEach(variables) { variable in
                     Button {
-                        presentedSheet = .variable(variable)
+                        inspectedVariable = variable
                     } label: {
                         VariableRow(variable: variable)
                     }
@@ -298,7 +244,7 @@ struct VariableExplorerView: View {
                     .listRowSeparatorTint(IDEPalette.stroke.opacity(0.6))
                     .contextMenu {
                         Button {
-                            presentedSheet = .variable(variable)
+                            inspectedVariable = variable
                         } label: {
                             Label("View Variable", systemImage: "rectangle.grid.2x2")
                         }

@@ -14,10 +14,12 @@ struct PyodideConfiguration {
     var indexURLs: [String] { bundledIndexURLs + remoteIndexURLs }
 
     static var live: PyodideConfiguration {
+        // Preload core scientific packages for fast cold start; heavier packages
+        // such as scipy, pandas and sympy load automatically on first import.
         PyodideConfiguration(
             bundledIndexURLs: bundledIndexURLs(),
             remoteIndexURLs: remoteIndexURLs(),
-            packages: ["numpy", "matplotlib", "scipy", "pandas", "sympy"],
+            packages: ["numpy", "matplotlib"],
             dpi: 120
         )
     }
@@ -57,10 +59,12 @@ struct PyodideConfiguration {
     }
 
     private static func remoteIndexURLs() -> [String] {
-        // Pin the runtime. Override with the `SpyderPyodideIndexURL` Info.plist
-        // key or the same UserDefaults key when developing against a fork.
+        // Pin the runtime. Override with the `SilkPyodideIndexURL` (or legacy
+        // `SpyderPyodideIndexURL`) Info.plist / UserDefaults key when developing.
         let pinned = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/"
-        let override = UserDefaults.standard.string(forKey: "SpyderPyodideIndexURL")
+        let override = UserDefaults.standard.string(forKey: "SilkPyodideIndexURL")
+            ?? (Bundle.main.object(forInfoDictionaryKey: "SilkPyodideIndexURL") as? String)
+            ?? UserDefaults.standard.string(forKey: "SpyderPyodideIndexURL")
             ?? (Bundle.main.object(forInfoDictionaryKey: "SpyderPyodideIndexURL") as? String)
 
         var urls: [String] = []
