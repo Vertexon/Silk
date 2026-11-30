@@ -97,6 +97,9 @@ struct IDEWorkspaceView: View {
         .sheet(isPresented: $store.isPresentingWorkspaceFiles) {
             FileWorkspaceView()
         }
+        .sheet(isPresented: $store.isPresentingPrivacyPolicy) {
+            PrivacyPolicyView()
+        }
         .alert("File Error", isPresented: Binding(
             get: { fileError != nil },
             set: { if !$0 { fileError = nil } }
@@ -278,6 +281,14 @@ struct IDEOptionsMenu: View {
                     store.clearPlots()
                 } label: {
                     Label("Clear Plots", systemImage: "photo.on.rectangle")
+                }
+            }
+
+            Section("About") {
+                Button {
+                    store.isPresentingPrivacyPolicy = true
+                } label: {
+                    Label("Privacy Policy", systemImage: "hand.raised")
                 }
             }
         } label: {

@@ -42,6 +42,7 @@ final class IDEStore {
     var isPresentingOpenDocument = false
     var isPresentingSaveDocument = false
     var isPresentingWorkspaceFiles = false
+    var isPresentingPrivacyPolicy = false
     var variableSortOption: VariableSortOption = .name
     var variableSortAscending = true
     var hiddenVariableBarActions: VariableBarHiddenActions = []
